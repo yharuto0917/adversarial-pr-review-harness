@@ -1,5 +1,6 @@
 import { detectNodeProject } from "./node-project.js";
 import type { SandboxPort } from "./ports.js";
+import { SandboxCommandError } from "./sandbox-errors.js";
 
 export type ProjectEcosystem = "node" | "python" | "go" | "rust";
 
@@ -137,13 +138,13 @@ export async function setupProject(sandbox: SandboxPort): Promise<ProjectDetecti
     const result = await sandbox.exec(project.installCommand);
     if (result.timedOut) {
       const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
-      throw new Error(
+      throw new SandboxCommandError(
         `timed out while installing dependencies with "${project.installCommand}" (exit ${result.exitCode})${detail ? `: ${detail}` : ""}`,
       );
     }
     if (result.exitCode !== 0) {
       const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
-      throw new Error(
+      throw new SandboxCommandError(
         `failed to install dependencies with "${project.installCommand}" (exit ${result.exitCode})${detail ? `: ${detail}` : ""}`,
       );
     }

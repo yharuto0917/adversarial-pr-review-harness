@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   destroyedSandboxes,
+  destroyedTargets,
   executed,
   executedCalls,
   faux,
@@ -37,6 +38,7 @@ describe("ReviewOrchestrator", () => {
     executed.length = 0;
     executedCalls.length = 0;
     destroyedSandboxes.length = 0;
+    destroyedTargets.length = 0;
     sandboxFiles.clear();
     remoteRepoFiles.clear();
     sandboxTestConfig.destroyFailuresRemaining = 0;
@@ -45,10 +47,16 @@ describe("ReviewOrchestrator", () => {
     sandboxTestConfig.installDelayMs = null;
     sandboxTestConfig.hangCommand = null;
     sandboxTestConfig.checkoutTimeoutSha = null;
+    sandboxTestConfig.transientCheckoutFailuresRemaining = 0;
+    sandboxTestConfig.transientErrorCode = "CONTAINER_UNAVAILABLE";
+    sandboxTestConfig.transientErrorReason = "max_container_instances_exceeded";
     sandboxTestConfig.maxLifetimeMs = null;
     sandboxTestConfig.cleanupPollMs = null;
     sandboxTestConfig.destroyRetryBaseDelayMs = null;
     sandboxTestConfig.destroyTimeoutMs = null;
+    sandboxTestConfig.provisionRetryDelaysMs = null;
+    sandboxTestConfig.jitterRandom = null;
+    sandboxTestConfig.idleGraceMs = null;
     clearInstallationTokenCache();
     vi.stubGlobal(
       "fetch",
@@ -158,7 +166,9 @@ describe("ReviewOrchestrator", () => {
       { toolName: "exec", isError: false, text: "exit code: 0\n--- stdout ---\nfrom-orchestrator" },
     ]);
     const sandboxId = executedCalls[0]?.sandboxId;
-    expect(sandboxId).toMatch(/^[0-9a-f]{64}$/);
+    expect(sandboxId).toMatch(/^sb-[0-9a-f]{24}-main-1$/);
+    expect(sandboxId?.length).toBeLessThanOrEqual(51);
+    expect(executedCalls[0]?.logicalSandboxId).toBe("octo/repo#1:delivery-1:main:1");
     expect(destroyedSandboxes).toEqual([sandboxId]);
     expect(sandboxFiles.has(sandboxId ?? "")).toBe(false);
     expect(executed).toEqual([
@@ -223,7 +233,7 @@ describe("ReviewOrchestrator", () => {
     const checkoutCmd = executed[0] ?? "";
     const expectedBasicAuth = btoa("x-access-token:ghs_inst_42");
     expect(checkoutCmd).toContain(
-      "GIT_TERMINAL_PROMPT=0 git fetch --depth 1 https://github.com/octo/repo.git -- abc123",
+      "GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch --depth 1 https://github.com/octo/repo.git -- abc123",
     );
     expect(checkoutCmd).not.toContain("http.extraHeader");
     expect(checkoutCmd).not.toContain("ghs_inst_42");
@@ -573,36 +583,35 @@ describe("ReviewOrchestrator", () => {
     expect(destroyedSandboxes).toHaveLength(3);
   });
 
-  it("依存インストール中に同じ head への start() が重なった場合、実行中の Promise を共有して node_modules を壊さず、全完了後に 1 回破棄する", async () => {
+  it("同じ head への別 delivery の並行 start() は独立 Sandbox へ分離して node_modules を干渉させず、同一 delivery の並行 start() は重複排除する", async () => {
     remoteRepoFiles.set("octo/repo@sha-concurrent", {
       "package.json": JSON.stringify({ name: "concurrent-app", scripts: { test: "vitest run" } }),
       "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
     });
 
     const toolOutputs: string[] = [];
-    faux.setResponses([
-      toolCall("exec", { command: "pnpm test" }),
-      (context) => {
-        const lastTool = [...context.messages].reverse().find((m) => m.role === "toolResult");
-        toolOutputs.push(
-          lastTool?.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("") ?? "",
-        );
-        return fauxAssistantMessage(fauxText("1回目完了"));
-      },
-      toolCall("exec", { command: "pnpm test" }),
-      (context) => {
-        const lastTool = [...context.messages].reverse().find((m) => m.role === "toolResult");
-        toolOutputs.push(
-          lastTool?.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("") ?? "",
-        );
-        return fauxAssistantMessage(fauxText("2回目完了"));
-      },
-    ]);
+    const runOrComplete: FauxResponseStep = (context) => {
+      const lastTool = [...context.messages].reverse().find((m) => m.role === "toolResult");
+      if (!lastTool) {
+        return toolCall("exec", { command: "pnpm test" });
+      }
+      toolOutputs.push(
+        lastTool.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join(""),
+      );
+      return fauxAssistantMessage(fauxText(`完了(${toolOutputs.length})`));
+    };
+    faux.setResponses([runOrComplete, runOrComplete, runOrComplete, runOrComplete]);
 
     const orchestrator = env.ORCHESTRATOR.getByName("octo/repo#920");
 
-    // 同じ head に対して 2 つの start() を同時に呼び出す
-    const [r1, r2] = await Promise.all([
+    // 同じ head に対して異なる deliveryId の 2 つの start() と、同一 deliveryId の重複 start() を同時に呼び出す
+    const [r1, r1Dup, r2] = await Promise.all([
+      orchestrator.start({
+        ...request,
+        deliveryId: "del-conc-1",
+        pullNumber: 920,
+        headSha: "sha-concurrent",
+      }),
       orchestrator.start({
         ...request,
         deliveryId: "del-conc-1",
@@ -617,23 +626,22 @@ describe("ReviewOrchestrator", () => {
       }),
     ]);
 
-    if (r1.accepted) {
-      await orchestrator.result("del-conc-1");
-    }
-    if (r2.accepted) {
-      await orchestrator.result("del-conc-2");
-    }
+    expect([r1.accepted, r1Dup.accepted].filter(Boolean)).toHaveLength(1);
+    expect(r2.accepted).toBe(true);
+    await orchestrator.result("del-conc-1");
+    await orchestrator.result("del-conc-2");
 
-    // チェックアウトと依存インストールは 1 回ずつしか走らず、両方ともインストール済み環境で実行でき、全完了後に 1 回破棄される
-    const checkoutCalls = executed.filter((cmd) => cmd.includes("git init -q"));
-    const installCalls = executed.filter((cmd) => cmd === "pnpm install --frozen-lockfile");
-    expect(checkoutCalls).toHaveLength(1);
-    expect(installCalls).toHaveLength(1);
+    // 別 delivery は互いに独立した 2 基の物理 Sandbox を持ち、同一 delivery 重複分は起動されない
+    const checkoutSandboxes = executedCalls
+      .filter((call) => call.options?.egress?.profile === "checkout")
+      .map((call) => call.sandboxId);
+    expect(checkoutSandboxes).toHaveLength(2);
+    expect(new Set(checkoutSandboxes).size).toBe(2);
     expect(toolOutputs).toEqual([
       "exit code: 0\n--- stdout ---\nPASS (pnpm test)",
       "exit code: 0\n--- stdout ---\nPASS (pnpm test)",
     ]);
-    expect(destroyedSandboxes).toHaveLength(1);
+    expect(new Set(destroyedSandboxes)).toEqual(new Set(checkoutSandboxes));
     expect(sandboxFiles.size).toBe(0);
   });
 
@@ -695,7 +703,7 @@ describe("ReviewOrchestrator", () => {
     expect(userPrompts[0]).toContain("テストコマンドの候補: pnpm test");
   });
 
-  it("ports().github を差し替えず get_diff / post_review / resolve_thread の 3 操作が installation token 経由で GitHub API に届く", async () => {
+  it("Agent ツールからは get_diff のみ installation token 経由で GitHub API に届き、post_review / resolve_thread は完全剥奪されて Orchestrator 専用となる", async () => {
     const githubCalls: Array<{
       url: string;
       method: string | undefined;
@@ -752,7 +760,7 @@ describe("ReviewOrchestrator", () => {
             toolResults.push({ toolName: msg.toolName, isError: msg.isError, text });
           }
         }
-        return fauxAssistantMessage(fauxText("GitHub 3 操作完了"));
+        return fauxAssistantMessage(fauxText("読取のみ完了"));
       },
     ]);
 
@@ -766,46 +774,48 @@ describe("ReviewOrchestrator", () => {
     });
     const result = await orchestrator.result("delivery-github-5");
 
-    expect(result).toMatchObject({ status: "done", text: "GitHub 3 操作完了" });
-    expect(toolResults).toEqual([
-      {
-        toolName: "get_diff",
-        isError: false,
-        text: "diff --git a/index.ts b/index.ts\n+const x = 1;",
-      },
-      { toolName: "resolve_thread", isError: false, text: "resolved PRRT_kwDO999" },
-      { toolName: "post_review", isError: false, text: "posted" },
-    ]);
-    // ツール結果にトークンが含まれないことを確認
+    expect(result).toMatchObject({ status: "done", text: "読取のみ完了" });
+    expect(toolResults[0]).toEqual({
+      toolName: "get_diff",
+      isError: false,
+      text: "diff --git a/index.ts b/index.ts\n+const x = 1;",
+    });
+    expect(toolResults[1]).toMatchObject({ toolName: "resolve_thread", isError: true });
+    expect(toolResults[2]).toMatchObject({ toolName: "post_review", isError: true });
     for (const r of toolResults) {
       expect(r.text).not.toContain("ghs_secret_token_99");
     }
 
-    // チェックアウト用（最小権限: repo + contents: read）と PR 操作用でトークン発行が分離され、
-    // PR 操作 3 回は 2 つ目のトークンをキャッシュ再利用する（計 5 回）
-    expect(githubCalls).toHaveLength(5);
+    // Agent 経由では書込 API（/reviews, /graphql）が一切呼ばれない（トークン発行 2 回 + get_diff 1 回 = 計 3 回）
+    expect(githubCalls).toHaveLength(3);
     expect(githubCalls[0]).toMatchObject({
       url: "https://api.github.com/app/installations/99/access_tokens",
       method: "POST",
       body: JSON.stringify({ repositories: ["repo"], permissions: { contents: "read" } }),
     });
-    expect(githubCalls[0]?.auth).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
-
-    expect(githubCalls[1]).toMatchObject({
-      url: "https://api.github.com/app/installations/99/access_tokens",
-      method: "POST",
+    expect(githubCalls[2]).toEqual({
+      url: "https://api.github.com/repos/octo/repo/pulls/5",
+      method: "GET",
+      auth: "Bearer ghs_secret_token_99",
+      accept: "application/vnd.github.v3.diff",
       body: undefined,
     });
-    expect(githubCalls[1]?.auth).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
 
-    expect(githubCalls.slice(2)).toEqual([
-      {
-        url: "https://api.github.com/repos/octo/repo/pulls/5",
-        method: "GET",
-        auth: "Bearer ghs_secret_token_99",
-        accept: "application/vnd.github.v3.diff",
-        body: undefined,
-      },
+    // 一方、Orchestrator 内部の githubWritePort() からは書込操作を実行できる
+    await runInDurableObject(orchestrator, async (instance) => {
+      const writePort = (
+        instance as unknown as {
+          githubWritePort(): {
+            postReview(body: string): Promise<void>;
+            resolveThread(threadId: string): Promise<void>;
+          };
+        }
+      ).githubWritePort();
+      await writePort.resolveThread("PRRT_kwDO999");
+      await writePort.postReview("Orchestrator による決定論的投稿");
+    });
+
+    expect(githubCalls.slice(3)).toEqual([
       {
         url: "https://api.github.com/graphql",
         method: "POST",
@@ -822,7 +832,7 @@ describe("ReviewOrchestrator", () => {
         method: "POST",
         auth: "Bearer ghs_secret_token_99",
         accept: "application/vnd.github+json",
-        body: JSON.stringify({ body: "すべて問題ありません。", event: "COMMENT" }),
+        body: JSON.stringify({ body: "Orchestrator による決定論的投稿", event: "COMMENT" }),
       },
     ]);
   });
@@ -866,7 +876,7 @@ describe("ReviewOrchestrator", () => {
     ]);
 
     const stub = env.ORCHESTRATOR.getByName("octo/repo#950");
-    await stub.start({
+    const receipt = await stub.start({
       ...request,
       deliveryId: "del-ttl-expire",
       pullNumber: 950,
@@ -885,21 +895,23 @@ describe("ReviewOrchestrator", () => {
     });
     expect(sandboxFiles.size).toBe(0);
 
-    // 強制破棄後に ports().sandbox が呼ばれても RUNNER へ届かず遮断される
+    // 強制破棄後に resolvePorts が呼ばれても RUNNER へ届かず遮断される
     await runInDurableObject(stub, async (instance) => {
-      const ports = (
-        instance as unknown as {
-          ports(): { sandbox: { exec(cmd: string): Promise<unknown> } };
-        }
-      ).ports();
-      await expect(ports.sandbox.exec("echo zombie")).rejects.toThrow(
-        "sandbox is no longer active; it has already been destroyed",
+      const resolver = instance as unknown as {
+        resolvePorts(ctx: { conversationId: string; toolName: string }): unknown;
+      };
+      expect(() =>
+        resolver.resolvePorts({ conversationId: receipt.session, toolName: "exec" }),
+      ).toThrow(/no longer active/);
+      expect(() => resolver.resolvePorts({ conversationId: "1", toolName: "exec" })).toThrow(
+        /no session lease/,
       );
     });
     expect(executed).not.toContain("echo zombie");
   });
 
   it("DO 退避で完了監視が失われたアイドル状態のサンドボックスを Lifecycle ジョブ (onJob) で回収する", async () => {
+    sandboxTestConfig.idleGraceMs = 0;
     faux.setResponses([fauxAssistantMessage(fauxText("完了済み"))]);
     const stub = env.ORCHESTRATOR.getByName("octo/repo#960");
     await stub.start({
@@ -911,7 +923,7 @@ describe("ReviewOrchestrator", () => {
     await stub.result("del-recovery");
     expect(destroyedSandboxes).toHaveLength(1);
 
-    // DO 退避により sandbox_active=1 とクリーンアップジョブが残存した状態を再現する
+    // DO 退避により sandbox_leases に孤立した ready リースとクリーンアップジョブが残存した状態を再現する
     await runInDurableObject(stub, async (instance) => {
       const orchestrator = instance as unknown as {
         ctx: DurableObjectState;
@@ -922,20 +934,37 @@ describe("ReviewOrchestrator", () => {
               fn: string;
               time: number;
               payload: unknown;
+              retry?: { maxAttempts: number };
               singleflight?: boolean;
             }): Promise<unknown>;
           };
         };
       };
+      const now = Date.now();
       orchestrator.ctx.storage.sql.exec(
-        "UPDATE review_target SET sandbox_active = 1, sandbox_generation = 9, sandbox_expires_at = ? WHERE id = 1",
-        Date.now() + 600_000,
+        `INSERT INTO sandbox_leases (
+           lease_id, run_id, generation, role, role_slug, seq,
+           sandbox_id, logical_sandbox_id, repository, pull_number, head_sha, installation_id,
+           owner_kind, execution_mode, install_mode, install_state, status,
+           test_commands_json, retry_count, next_retry_at, destroy_retry_count, last_error,
+           expires_at, created_at, updated_at, destroyed_at
+         ) VALUES (
+           'orphan-lease-1', 'run-orphan', 1, 'main', 'main', 99,
+           'sb-0123456789abcdef01234567-main-99', 'octo/repo#960:run-orphan:main:99',
+           'octo/repo', 960, 'sha-rec', 42,
+           'session', 'full', 'lazy', 'skipped', 'ready',
+           '[]', 0, NULL, 0, NULL, ?, ?, ?, NULL
+         )`,
+        now + 600_000,
+        now - 1_000,
+        now - 1_000,
       );
       await orchestrator.lifecycle.jobs.push({
         id: "sandbox-cleanup",
         fn: "cleanupSandbox",
-        time: Date.now() + 40,
-        payload: { generation: 9 },
+        time: now + 40,
+        payload: {},
+        retry: { maxAttempts: 1 },
         singleflight: true,
       });
     });
@@ -1004,7 +1033,8 @@ describe("ReviewOrchestrator", () => {
       expect(results[1]?.status).toBe("rejected");
     });
 
-    expect(destroyedSandboxes).toHaveLength(1);
+    expect(destroyedSandboxes).toHaveLength(2);
+    expect(new Set(destroyedSandboxes).size).toBe(2);
     expect(sandboxFiles.size).toBe(0);
   });
 
@@ -1053,17 +1083,10 @@ describe("ReviewOrchestrator", () => {
     await stub.result("del-max-retry");
     expect(destroyedSandboxes).toHaveLength(0);
 
-    // 最大リトライ（5 回）消化後、sandbox_active が 0 になりジョブが停止することを確認
+    // 最大リトライ（5 回）消化後、アクティブコンテナ数が 0 になりジョブが停止することを確認
     await vi.waitFor(
       async () => {
-        const active = await runInDurableObject(stub, (instance) => {
-          const sql = (instance as unknown as { ctx: DurableObjectState }).ctx.storage.sql;
-          return sql
-            .exec<{ sandbox_active: number }>(
-              "SELECT sandbox_active FROM review_target WHERE id = 1",
-            )
-            .toArray()[0]?.sandbox_active;
-        });
+        const active = await stub.activeContainerCount();
         expect(active).toBe(0);
       },
       { timeout: 3_000 },
@@ -1126,6 +1149,15 @@ describe("ReviewOrchestrator", () => {
     const secondOutcome = await stub2.result("del-hang-second");
     expect(secondOutcome).toMatchObject({ status: "done", text: "後続完了" });
     expect(Date.now() - secondStartAt).toBeLessThan(350);
+
+    // 先行 del-hang-first のハング破棄も個別 retrySandboxDestroy で取りこぼさず回収される
+    await vi.waitFor(
+      async () => {
+        expect(destroyedSandboxes).toHaveLength(3);
+        expect(await stub2.activeContainerCount()).toBe(0);
+      },
+      { timeout: 2_000 },
+    );
   });
 
   it("後片付けの事前・事後処理（ジョブ登録/解除）が例外を投げてもレビュー結果や元のセットアップエラーを失わず次回開始も成功する", async () => {
@@ -1279,6 +1311,405 @@ describe("ReviewOrchestrator", () => {
       },
       { timeout: 2_000 },
     );
+  });
+
+  it("マルチ Agent 並列実行: api.conversationId 経由で独立 Sandbox へ振り分け、Main・各 Verifier を段階的即座破棄して Step 4〜5 のアクティブコンテナを 0 に保つ", async () => {
+    remoteRepoFiles.set("octo/repo@sha-multi", {
+      "package.json": JSON.stringify({ name: "multi-app", scripts: { test: "vitest run" } }),
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      "src/app.ts": "export const x = 1;\n",
+    });
+
+    const stub = env.ORCHESTRATOR.getByName("octo/repo#990");
+    const runId = "run-phase4-multi";
+
+    // Step 2: Main Agent 独立 Sandbox（Lazy Install）を起動・実行・終了直後に即破棄
+    const mainAcq = await stub.acquireAgentSandbox({
+      runId,
+      generation: 1,
+      role: "main",
+      roleSlug: "main",
+      repository: "octo/repo",
+      pullNumber: 990,
+      headSha: "sha-multi",
+      installationId: 42,
+      installMode: "lazy",
+    });
+    expect(mainAcq.status).toBe("ready");
+    if (mainAcq.status !== "ready") return;
+    expect(mainAcq.lease.target.sandboxId.length).toBeLessThanOrEqual(51);
+    expect(await stub.activeContainerCount(runId)).toBe(1);
+
+    faux.setResponses([
+      toolCall("read_file", { path: "src/app.ts" }),
+      toolCall("report_finding", {
+        path: "src/app.ts",
+        line: 1,
+        severity: "major",
+        title: "main finding",
+        body: "detected by main",
+      }),
+      fauxAssistantMessage(fauxText("Step 2 完了")),
+    ]);
+    const mainReceipt = await stub.createAgentSession({
+      runId,
+      operationId: "op-main",
+      generation: 1,
+      role: "main",
+      sandboxLeaseId: mainAcq.lease.leaseId,
+      executionMode: "full",
+      prompt: "Step 2 Main Review",
+    });
+    const mainResult = await stub.waitAgentSession(mainReceipt.session, mainReceipt.operationId);
+    expect(mainResult).toMatchObject({ status: "done", text: "Step 2 完了" });
+
+    // Main は read_file のみだったので Lazy Install は一度も走っていない
+    expect(executedCalls.filter((c) => c.options?.egress?.profile === "install")).toHaveLength(0);
+
+    // Step 2 終了直後に Main Sandbox を即破棄
+    await stub.releaseRunSandboxesByRole(runId, "main", "stage_completed");
+    expect(await stub.activeContainerCount(runId)).toBe(0);
+    expect(destroyedSandboxes).toContain(mainAcq.lease.target.sandboxId);
+
+    // Step 3: 3 体の Verifier を並列起動（衝突しない 51 文字以下の独立物理 ID）
+    const verifiers = await Promise.all(
+      [0, 1, 2].map((idx) =>
+        stub.acquireAgentSandbox({
+          runId,
+          generation: 1,
+          role: "verifier",
+          roleSlug: `verifier-${idx}`,
+          repository: "octo/repo",
+          pullNumber: 990,
+          headSha: "sha-multi",
+          installationId: 42,
+          installMode: "lazy",
+        }),
+      ),
+    );
+    const vLeases = verifiers.map((v) => {
+      expect(v.status).toBe("ready");
+      if (v.status !== "ready") throw new Error("expected ready");
+      expect(v.lease.target.sandboxId.length).toBeLessThanOrEqual(51);
+      return v.lease;
+    });
+    expect(
+      new Set([mainAcq.lease.target.sandboxId, ...vLeases.map((l) => l.target.sandboxId)]).size,
+    ).toBe(4);
+    expect(await stub.activeContainerCount(runId)).toBe(3);
+
+    // 各 Verifier が自身の conversationId 経由で自身の Sandbox・指摘ストアのみへ到達する
+    for (let idx = 0; idx < vLeases.length; idx += 1) {
+      const lease = vLeases[idx];
+      if (!lease) throw new Error("expected verifier lease");
+      faux.setResponses([
+        toolCall("write_file", { path: `v${idx}.txt`, content: `only-v${idx}` }),
+        toolCall("exec", { command: `cat v${idx}.txt` }),
+        toolCall("report_finding", {
+          path: "src/app.ts",
+          line: idx + 1,
+          severity: "minor",
+          title: `verifier-${idx} finding`,
+          body: `from v${idx}`,
+        }),
+        fauxAssistantMessage(fauxText(`v${idx} 完了`)),
+      ]);
+      const vReceipt = await stub.createAgentSession({
+        runId,
+        operationId: `op-v${idx}`,
+        generation: 1,
+        role: "verifier",
+        sandboxLeaseId: lease.leaseId,
+        executionMode: "full",
+        prompt: `Step 3 Verifier ${idx}`,
+      });
+      const vOutcome = await stub.waitAgentSession(vReceipt.session, vReceipt.operationId);
+      expect(vOutcome).toMatchObject({ status: "done", text: `v${idx} 完了` });
+
+      // 完了した Verifier 個体から順次即破棄する
+      await stub.releaseSandbox(lease.leaseId, "verifier_completed");
+      expect(await stub.activeContainerCount(runId)).toBe(vLeases.length - idx - 1);
+      expect(destroyedSandboxes).toContain(lease.target.sandboxId);
+    }
+
+    // 指摘が各 operationId ごとに完全分離されている
+    expect((await stub.findings("op-main")).map((f) => f.title)).toEqual(["main finding"]);
+    expect((await stub.findings("op-v0")).map((f) => f.title)).toEqual(["verifier-0 finding"]);
+    expect((await stub.findings("op-v1")).map((f) => f.title)).toEqual(["verifier-1 finding"]);
+    expect((await stub.findings("op-v2")).map((f) => f.title)).toEqual(["verifier-2 finding"]);
+
+    // 各 Verifier の cat コマンドが自身の物理 sandboxId へ正しくルーティングされた
+    for (let idx = 0; idx < vLeases.length; idx += 1) {
+      const catCall = executedCalls.find((c) => c.command === `cat v${idx}.txt`);
+      expect(catCall?.sandboxId).toBe(vLeases[idx]?.target.sandboxId);
+    }
+
+    // Step 4〜5: アクティブコンテナ数 0 のまま synthesis (no_sandbox) セッションを実行でき、Sandbox ツールは拒否される
+    expect(await stub.activeContainerCount(runId)).toBe(0);
+    const synthToolResults: Array<{ toolName: string; isError: boolean }> = [];
+    faux.setResponses([
+      toolCall("get_diff", {}),
+      toolCall("read_file", { path: "src/app.ts" }),
+      toolCall("exec", { command: "echo forbidden" }),
+      (ctx) => {
+        for (const msg of ctx.messages) {
+          if (msg.role === "toolResult") {
+            synthToolResults.push({ toolName: msg.toolName, isError: msg.isError });
+          }
+        }
+        return fauxAssistantMessage(fauxText("Step 5 まとめ完了"));
+      },
+    ]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/app/installations/42/access_tokens")) {
+          return Response.json(
+            { token: "ghs_inst_42", expires_at: new Date(Date.now() + 3600_000).toISOString() },
+            { status: 201 },
+          );
+        }
+        if (url.endsWith("/repos/octo/repo/pulls/990")) {
+          return new Response("diff --git a/src/app.ts b/src/app.ts", { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+    const synthReceipt = await stub.createAgentSession({
+      runId,
+      operationId: "op-synth",
+      generation: 1,
+      role: "synthesis",
+      sandboxLeaseId: null,
+      executionMode: "no_sandbox",
+      prompt: "Step 5 まとめ合成",
+    });
+    const synthOutcome = await stub.waitAgentSession(
+      synthReceipt.session,
+      synthReceipt.operationId,
+    );
+    expect(synthOutcome).toMatchObject({ status: "done", text: "Step 5 まとめ完了" });
+    expect(synthToolResults).toEqual([
+      { toolName: "get_diff", isError: false },
+      { toolName: "read_file", isError: true },
+      { toolName: "exec", isError: true },
+    ]);
+    expect(await stub.activeContainerCount(runId)).toBe(0);
+  });
+
+  it("Lazy Install: CI 通過済み PR は軽量 checkout のみで起動し、初回 exec 時のみ DO 制御下で 1 回だけ setupProject (egress: install → locked) を実行する", async () => {
+    remoteRepoFiles.set("octo/repo@sha-lazy", {
+      "package.json": JSON.stringify({ name: "lazy-app", scripts: { test: "vitest run" } }),
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      "src/index.ts": "export const ok = true;\n",
+    });
+
+    const toolOutputs: string[] = [];
+    faux.setResponses([
+      toolCall("read_file", { path: "src/index.ts" }),
+      toolCall("list_files", { path: "." }),
+      toolCall("exec", { command: "pnpm test" }),
+      toolCall("exec", { command: "pnpm test" }),
+      (ctx) => {
+        for (const msg of ctx.messages) {
+          if (msg.role === "toolResult") {
+            toolOutputs.push(
+              msg.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join(""),
+            );
+          }
+        }
+        return fauxAssistantMessage(fauxText("Lazy 検証完了"));
+      },
+    ]);
+
+    const stub = env.ORCHESTRATOR.getByName("octo/repo#991");
+    await stub.start({
+      ...request,
+      deliveryId: "del-lazy-1",
+      pullNumber: 991,
+      headSha: "sha-lazy",
+      installMode: "lazy",
+    });
+    const outcome = await stub.result("del-lazy-1");
+
+    expect(outcome).toMatchObject({ status: "done", text: "Lazy 検証完了" });
+    expect(toolOutputs[2]).toBe("exit code: 0\n--- stdout ---\nPASS (pnpm test)");
+    expect(toolOutputs[3]).toBe("exit code: 0\n--- stdout ---\nPASS (pnpm test)");
+
+    // checkout(1) → install(1, 初回 exec 時のみ) → locked exec(2) の順で実行される
+    expect(executedCalls.map((c) => c.options?.egress?.profile ?? "locked")).toEqual([
+      "checkout",
+      "install",
+      "locked",
+      "locked",
+    ]);
+    expect(destroyedSandboxes).toHaveLength(1);
+    expect(await stub.activeContainerCount()).toBe(0);
+  });
+
+  it("static_only モードは setupProject / exec / write_file を 2 層で全面遮断する", async () => {
+    remoteRepoFiles.set("octo/repo@sha-fork", {
+      "package.json": JSON.stringify({ name: "fork-app", scripts: { test: "vitest run" } }),
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      "src/fork.ts": "export const fork = 1;\n",
+    });
+
+    const toolResults: Array<{ toolName: string; isError: boolean }> = [];
+    faux.setResponses([
+      toolCall("read_file", { path: "src/fork.ts" }),
+      toolCall("write_file", { path: "evil.ts", content: "bad" }),
+      toolCall("exec", { command: "pnpm test" }),
+      (ctx) => {
+        for (const msg of ctx.messages) {
+          if (msg.role === "toolResult") {
+            toolResults.push({ toolName: msg.toolName, isError: msg.isError });
+          }
+        }
+        return fauxAssistantMessage(fauxText("static_only 完了"));
+      },
+    ]);
+
+    const stub = env.ORCHESTRATOR.getByName("octo/repo#992");
+    await stub.start({
+      ...request,
+      deliveryId: "del-static-only",
+      pullNumber: 992,
+      headSha: "sha-fork",
+      executionMode: "static_only",
+      installMode: "eager",
+    });
+    const outcome = await stub.result("del-static-only");
+
+    expect(outcome).toMatchObject({ status: "done", text: "static_only 完了" });
+    expect(toolResults).toEqual([
+      { toolName: "read_file", isError: false },
+      { toolName: "write_file", isError: true },
+      { toolName: "exec", isError: true },
+    ]);
+    expect(executedCalls.map((c) => c.options?.egress?.profile)).toEqual(["checkout"]);
+    expect(await stub.activeContainerCount()).toBe(0);
+  });
+
+  it("503 コンテナ上限枯渇時は即失敗せず Lifecycle.jobs の遅延リトライで回復し、上限超過時は unanswered で収束する", async () => {
+    sandboxTestConfig.provisionRetryDelaysMs = [30, 60, 120, 240];
+    sandboxTestConfig.jitterRandom = 0.5;
+
+    // 1. 2 回 503 の後、3 回目で回復してレビュー完走する
+    sandboxTestConfig.transientCheckoutFailuresRemaining = 2;
+    faux.setResponses([fauxAssistantMessage(fauxText("503 から回復完了"))]);
+
+    const stub1 = env.ORCHESTRATOR.getByName("octo/repo#993");
+    const receipt1 = await stub1.start({
+      ...request,
+      deliveryId: "del-503-recover",
+      pullNumber: 993,
+      headSha: "sha-503-ok",
+      installMode: "lazy",
+    });
+    expect(receipt1.accepted).toBe(true);
+
+    const outcome1 = await stub1.result("del-503-recover");
+    expect(outcome1).toMatchObject({ status: "done", text: "503 から回復完了" });
+    expect(executedCalls.filter((c) => c.options?.egress?.profile === "checkout")).toHaveLength(3);
+    expect(destroyedSandboxes).toHaveLength(1);
+    expect(await stub1.activeContainerCount()).toBe(0);
+
+    // 2. 5 回連続 503（初回 + 4 回バックオフ全失敗）時は unanswered で収束しコンテナを残さない
+    executedCalls.length = 0;
+    destroyedSandboxes.length = 0;
+    sandboxTestConfig.transientCheckoutFailuresRemaining = 10;
+
+    const stub2 = env.ORCHESTRATOR.getByName("octo/repo#994");
+    const receipt2 = await stub2.start({
+      ...request,
+      deliveryId: "del-503-exhaust",
+      pullNumber: 994,
+      headSha: "sha-503-fail",
+      installMode: "lazy",
+    });
+    expect(receipt2.accepted).toBe(true);
+
+    const outcome2 = await stub2.result("del-503-exhaust");
+    expect(outcome2.status).toBe("unanswered");
+    expect(outcome2.reason).toContain("max_container_instances_exceeded");
+    expect(executedCalls.filter((c) => c.options?.egress?.profile === "checkout")).toHaveLength(5);
+    expect(await stub2.activeContainerCount()).toBe(0);
+  });
+
+  it("abortAndReleaseAll が並列実行中の全セッションへ abort({ session }) を送り全アクティブ Sandbox を並列破棄する", async () => {
+    sandboxTestConfig.hangCommand = "sleep 999";
+    const stub = env.ORCHESTRATOR.getByName("octo/repo#995");
+    const runId = "run-abort-all";
+
+    const [a1, a2] = await Promise.all([
+      stub.acquireAgentSandbox({
+        runId,
+        generation: 1,
+        role: "verifier",
+        roleSlug: "v0",
+        repository: "octo/repo",
+        pullNumber: 995,
+        headSha: "sha-abort",
+        installationId: 42,
+        installMode: "lazy",
+      }),
+      stub.acquireAgentSandbox({
+        runId,
+        generation: 1,
+        role: "verifier",
+        roleSlug: "v1",
+        repository: "octo/repo",
+        pullNumber: 995,
+        headSha: "sha-abort",
+        installationId: 42,
+        installMode: "lazy",
+      }),
+    ]);
+    if (a1.status !== "ready" || a2.status !== "ready") throw new Error("expected ready");
+
+    faux.setResponses([
+      toolCall("exec", { command: "sleep 999" }),
+      toolCall("exec", { command: "sleep 999" }),
+      fauxAssistantMessage(fauxText("never 1")),
+      fauxAssistantMessage(fauxText("never 2")),
+    ]);
+
+    const [r1, r2] = await Promise.all([
+      stub.createAgentSession({
+        runId,
+        operationId: "op-abort-1",
+        generation: 1,
+        role: "verifier",
+        sandboxLeaseId: a1.lease.leaseId,
+        executionMode: "full",
+        prompt: "hang 1",
+      }),
+      stub.createAgentSession({
+        runId,
+        operationId: "op-abort-2",
+        generation: 1,
+        role: "verifier",
+        sandboxLeaseId: a2.lease.leaseId,
+        executionMode: "full",
+        prompt: "hang 2",
+      }),
+    ]);
+
+    await vi.waitFor(() => {
+      expect(executed.filter((cmd) => cmd === "sleep 999")).toHaveLength(2);
+    });
+
+    await stub.abortAndReleaseAll("superseded");
+
+    const [o1, o2] = await Promise.all([
+      stub.waitAgentSession(r1.session, r1.operationId),
+      stub.waitAgentSession(r2.session, r2.operationId),
+    ]);
+    expect(o1.status).toBe("unanswered");
+    expect(o2.status).toBe("unanswered");
+    expect(destroyedSandboxes).toHaveLength(2);
+    expect(await stub.activeContainerCount()).toBe(0);
   });
 });
 

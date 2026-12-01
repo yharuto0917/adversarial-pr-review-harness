@@ -1,7 +1,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 
-import type { SandboxPort } from "../ports.js";
+import { type PortResolver, resolvePort, type SandboxPort } from "../ports.js";
 import { text } from "./result.js";
 
 /** コマンド出力がコンテキストを食い潰さないための上限。超過分は Pi が切り詰める。 */
@@ -12,9 +12,10 @@ const MAX_TOOL_EXEC_TIMEOUT_SECONDS = 120;
 
 /**
  * fs / shell 操作をモデル向けツールとして露出する。
+ * すべてのツール実行は `api.conversationId` から対応する独立 Sandbox へ動的ルーティングされる。
  * `replay` は中断後に再実行してよいかの宣言で、副作用が読めない `exec` だけ既定（再実行しない）のままにする。
  */
-export function createSandboxTools(sandbox: SandboxPort): ToolRegistration[] {
+export function createSandboxTools(sandbox: PortResolver<SandboxPort>): ToolRegistration[] {
   const exec = defineTool({
     name: "exec",
     description:
@@ -30,11 +31,15 @@ export function createSandboxTools(sandbox: SandboxPort): ToolRegistration[] {
       ),
     }),
     outputLimits: EXEC_OUTPUT_LIMITS,
-    async execute({ command, timeoutSeconds }) {
+    async execute({ command, timeoutSeconds }, api) {
+      const port = await resolvePort(sandbox, {
+        conversationId: String(api.conversationId),
+        toolName: "exec",
+      });
       const result =
         timeoutSeconds === undefined
-          ? await sandbox.exec(command)
-          : await sandbox.exec(command, { timeoutMs: timeoutSeconds * 1_000 });
+          ? await port.exec(command)
+          : await port.exec(command, { timeoutMs: timeoutSeconds * 1_000 });
       const header = result.timedOut
         ? `exit code: ${result.exitCode} (timed out)`
         : `exit code: ${result.exitCode}`;
@@ -54,8 +59,12 @@ export function createSandboxTools(sandbox: SandboxPort): ToolRegistration[] {
     parameters: Type.Object({ path: Type.String({ minLength: 1 }) }),
     replay: "safe",
     outputLimits: READ_OUTPUT_LIMITS,
-    async execute({ path }) {
-      return text(await sandbox.readFile(path));
+    async execute({ path }, api) {
+      const port = await resolvePort(sandbox, {
+        conversationId: String(api.conversationId),
+        toolName: "read_file",
+      });
+      return text(await port.readFile(path));
     },
   });
 
@@ -66,8 +75,12 @@ export function createSandboxTools(sandbox: SandboxPort): ToolRegistration[] {
     parameters: Type.Object({ path: Type.String({ minLength: 1 }), content: Type.String() }),
     // 全体を上書きするので、二度実行しても結果は変わらない
     replay: "safe",
-    async execute({ path, content }) {
-      await sandbox.writeFile(path, content);
+    async execute({ path, content }, api) {
+      const port = await resolvePort(sandbox, {
+        conversationId: String(api.conversationId),
+        toolName: "write_file",
+      });
+      await port.writeFile(path, content);
       return text(`wrote ${path}`);
     },
   });
@@ -78,8 +91,12 @@ export function createSandboxTools(sandbox: SandboxPort): ToolRegistration[] {
     parameters: Type.Object({ path: Type.String({ minLength: 1 }) }),
     replay: "safe",
     outputLimits: READ_OUTPUT_LIMITS,
-    async execute({ path }) {
-      const files = await sandbox.listFiles(path);
+    async execute({ path }, api) {
+      const port = await resolvePort(sandbox, {
+        conversationId: String(api.conversationId),
+        toolName: "list_files",
+      });
+      const files = await port.listFiles(path);
       return text(files.length > 0 ? files.join("\n") : "(empty)");
     },
   });

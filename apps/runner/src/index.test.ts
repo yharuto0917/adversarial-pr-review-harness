@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { formatSandboxTransientError } from "@repo/harness";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type MockOutboundHandler = (
@@ -24,9 +25,17 @@ const getSandboxMock = vi.fn((..._args: unknown[]) => sandboxStub);
 
 class MockContainerProxy {}
 
+interface MockDoStorage {
+  readonly data: Map<string, unknown>;
+  get: ReturnType<typeof vi.fn>;
+  put: ReturnType<typeof vi.fn>;
+  delete: ReturnType<typeof vi.fn>;
+}
+
 interface MockDoCtx {
   blockConcurrencyWhile: (cb: () => Promise<void>) => Promise<void>;
   abort: ReturnType<typeof vi.fn>;
+  storage: MockDoStorage;
 }
 
 class MockSandboxBase {
@@ -96,10 +105,13 @@ vi.mock("cloudflare:workers", () => ({
   },
 }));
 
+const isPlatformTransientErrorMock = vi.fn((_error: unknown) => false);
+
 vi.mock("@cloudflare/sandbox", () => ({
   ContainerProxy: MockContainerProxy,
   Sandbox: MockSandboxBase,
   getSandbox: (...args: unknown[]) => getSandboxMock(...args),
+  isPlatformTransientError: (error: unknown) => isPlatformTransientErrorMock(error),
 }));
 
 const { ContainerProxy, ReviewSandbox, SANDBOX_SLEEP_AFTER, SandboxEntrypoint } = await import(
@@ -128,8 +140,20 @@ interface MockSandboxMethods {
   readonly appliedInterceptions: Array<{ method: string; params: unknown }>;
 }
 
-function createReviewSandbox(envOverrides: Record<string, unknown> = {}) {
+function createReviewSandbox(
+  envOverrides: Record<string, unknown> = {},
+  initialStorage: Record<string, unknown> = {},
+) {
   const pendingInit: Promise<void>[] = [];
+  const data = new Map<string, unknown>(Object.entries(initialStorage));
+  const storage: MockDoStorage = {
+    data,
+    get: vi.fn(async (key: string) => data.get(key)),
+    put: vi.fn(async (key: string, value: unknown) => {
+      data.set(key, value);
+    }),
+    delete: vi.fn(async (key: string) => data.delete(key)),
+  };
   const ctx: MockDoCtx = {
     blockConcurrencyWhile: vi.fn((cb: () => Promise<void>) => {
       const p = cb();
@@ -137,6 +161,7 @@ function createReviewSandbox(envOverrides: Record<string, unknown> = {}) {
       return p;
     }),
     abort: vi.fn(),
+    storage,
   };
   const env = { Sandbox: {} as Env["Sandbox"], ...envOverrides };
   const instance = new ReviewSandbox(
@@ -148,6 +173,7 @@ function createReviewSandbox(envOverrides: Record<string, unknown> = {}) {
     instance,
     mocks,
     ctx,
+    storage,
     waitForInit: () => Promise.all(pendingInit),
   };
 }
@@ -682,20 +708,133 @@ describe("ReviewSandbox", () => {
     );
 
     // 2. locked 復帰失敗で poisoned 状態になった後でも destroyGuarded() は破棄できる
-    mocks.exec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 });
-    mocks.setOutboundHandler.mockImplementation(async (method: string) => {
+    const poisoned = createReviewSandbox();
+    await poisoned.waitForInit();
+    poisoned.mocks.setOutboundHandler.mockClear();
+    poisoned.mocks.exec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 });
+    poisoned.mocks.setOutboundHandler.mockImplementation(async (method: string) => {
       if (method === "locked") {
         throw new Error("locked rpc down");
       }
     });
     await expect(
-      instance.execWithEgress("pnpm install", { egress: { profile: "install" } }),
+      poisoned.instance.execWithEgress("pnpm install", { egress: { profile: "install" } }),
     ).rejects.toThrow("locked rpc down");
     expect(errorSpy).toHaveBeenCalled();
 
-    mocks.destroy.mockClear();
-    await instance.destroyGuarded("sandbox-poisoned");
-    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    poisoned.mocks.destroy.mockClear();
+    await poisoned.instance.destroyGuarded("sandbox-poisoned");
+    expect(poisoned.mocks.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("destroyGuarded 後の遅延 RPC はコンテナを起動せず即拒否され、DO 再起動後も destroyed と logicalSandboxId が復元される", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const { instance, mocks, storage, waitForInit } = createReviewSandbox();
+    await waitForInit();
+
+    await instance.destroyGuarded("octo/repo#66:run-1:main:1");
+
+    await expect(instance.execWithEgress("echo zombie")).rejects.toThrow(
+      "sandbox has been destroyed",
+    );
+    await expect(instance.readFileGuarded("README.md")).rejects.toThrow(
+      "sandbox has been destroyed",
+    );
+    await expect(instance.writeFileGuarded("a.txt", "x")).rejects.toThrow(
+      "sandbox has been destroyed",
+    );
+    await expect(instance.listFilesGuarded(".")).rejects.toThrow("sandbox has been destroyed");
+    expect(mocks.exec).not.toHaveBeenCalled();
+    expect(mocks.readFile).not.toHaveBeenCalled();
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+    expect(mocks.listFiles).not.toHaveBeenCalled();
+
+    // DO 再起動後も KV から logicalSandboxId と destroyed フラグが復元される
+    const restarted = createReviewSandbox({}, Object.fromEntries(storage.data.entries()));
+    await restarted.waitForInit();
+    expect(restarted.mocks.setOutboundHandler).toHaveBeenCalledWith("locked", {
+      logicalSandboxId: "octo/repo#66:run-1:main:1",
+    });
+    await expect(restarted.instance.readFileGuarded("README.md")).rejects.toThrow(
+      "sandbox has been destroyed",
+    );
+
+    // 明示的な resetContainer: true 付き checkout のみクリーンに再初期化を許可する
+    restarted.mocks.exec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 });
+    const res = await restarted.instance.execWithEgress("git fetch", {
+      egress: { profile: "checkout", repository: "octo/repo", resetContainer: true },
+    });
+    expect(res.exitCode).toBe(0);
+  });
+
+  it("destroyGuarded 後の遅延呼び出しは logicalSandboxId ストレージを上書きせずに拒否される", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const { instance, storage, waitForInit } = createReviewSandbox();
+    await waitForInit();
+
+    await instance.destroyGuarded("octo/repo#66:run-1:main:1");
+    storage.put.mockClear();
+
+    await expect(
+      instance.readFileGuarded("README.md", "octo/repo#66:run-spoof:main:9"),
+    ).rejects.toThrow("sandbox has been destroyed");
+    await expect(
+      instance.writeFileGuarded("a.txt", "x", "octo/repo#66:run-spoof:main:9"),
+    ).rejects.toThrow("sandbox has been destroyed");
+    await expect(instance.listFilesGuarded(".", "octo/repo#66:run-spoof:main:9")).rejects.toThrow(
+      "sandbox has been destroyed",
+    );
+    await expect(
+      instance.execWithEgress("echo spoof", undefined, "octo/repo#66:run-spoof:main:9"),
+    ).rejects.toThrow("sandbox has been destroyed");
+
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(storage.data.get("review_sandbox:logical_sandbox_id")).toBe("octo/repo#66:run-1:main:1");
+  });
+
+  it("ReviewSandbox DO 内部で ContainerUnavailableError / 503 / platform transient を [SANDBOX_TRANSIENT:...] へ正規化する", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { instance, mocks, waitForInit } = createReviewSandbox();
+    await waitForInit();
+
+    const capacityErr = Object.assign(
+      new Error("Maximum number of running container instances exceeded."),
+      {
+        name: "ContainerUnavailableError",
+        errorResponse: {
+          code: "CONTAINER_UNAVAILABLE",
+          httpStatus: 503,
+          context: { reason: "max_container_instances_exceeded", retryAfterMs: 15_000 },
+        },
+      },
+    );
+    mocks.exec.mockRejectedValueOnce(capacityErr);
+
+    await expect(
+      instance.execWithEgress(
+        "git fetch",
+        { egress: { profile: "checkout", repository: "octo/repo" } },
+        "octo/repo#66:run-1:v0:2",
+      ),
+    ).rejects.toThrow(
+      "[SANDBOX_TRANSIENT:CONTAINER_UNAVAILABLE:max_container_instances_exceeded:retryAfterMs=15000]",
+    );
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "sandbox.transient_error",
+        operation: "exec:checkout",
+        logicalSandboxId: "octo/repo#66:run-1:v0:2",
+        code: "CONTAINER_UNAVAILABLE",
+        reason: "max_container_instances_exceeded",
+      }),
+    );
+
+    // isPlatformTransientError(error) が true の場合も正規化される
+    isPlatformTransientErrorMock.mockReturnValueOnce(true);
+    mocks.readFile.mockRejectedValueOnce(new Error("transient do reset"));
+    await expect(instance.readFileGuarded("README.md", "octo/repo#66:run-1:v0:2")).rejects.toThrow(
+      "[SANDBOX_TRANSIENT:PLATFORM_TRANSIENT:platform_transient]",
+    );
   });
 
   it("checkout 実行中に destroyGuarded が割り込んだ場合は #destroyEpoch 変化を検知して中断し、locked へ復帰する", async () => {
@@ -808,7 +947,7 @@ describe("SandboxEntrypoint", () => {
     vi.clearAllMocks();
   });
 
-  it("writeFile / readFile / listFiles / exec / destroy を ReviewSandbox のガード付きメソッドへ委譲する", async () => {
+  it("SandboxTarget（物理 ID + 論理 ID）を分離受領し ReviewSandbox のガード付きメソッドへ委譲する", async () => {
     sandboxStub.writeFileGuarded.mockResolvedValue(undefined);
     sandboxStub.readFileGuarded.mockResolvedValue("hello");
     sandboxStub.listFilesGuarded.mockResolvedValue(["repro.txt", "README.md"]);
@@ -819,38 +958,97 @@ describe("SandboxEntrypoint", () => {
     });
     sandboxStub.destroyGuarded.mockResolvedValue(undefined);
 
-    await entrypoint.writeFile("sandbox-1", "repro.txt", "hello");
-    const content = await entrypoint.readFile("sandbox-1", "repro.txt");
-    const files = await entrypoint.listFiles("sandbox-1", ".");
-    const execResult = await entrypoint.exec("sandbox-1", "cat repro.txt", {
+    const target = {
+      sandboxId: "sb-0123456789abcdef01234567-main-1",
+      logicalSandboxId: "octo/repo#66:run-1:main:1",
+    };
+
+    await entrypoint.writeFile(target, "repro.txt", "hello");
+    const content = await entrypoint.readFile(target, "repro.txt");
+    const files = await entrypoint.listFiles(target, ".");
+    const execResult = await entrypoint.exec(target, "cat repro.txt", {
       egress: { profile: "install" },
       timeoutMs: 30_000,
     });
-    await entrypoint.destroy("sandbox-1");
+    await entrypoint.destroy(target);
 
     expect(content).toBe("hello");
     expect(files).toEqual(["repro.txt", "README.md"]);
     expect(execResult).toEqual({ stdout: "hello\n", stderr: "", exitCode: 0 });
+    expect(getSandboxMock).toHaveBeenCalledWith(namespace, target.sandboxId, {
+      normalizeId: true,
+    });
+    expect(sandboxStub.writeFileGuarded).toHaveBeenCalledWith(
+      "repro.txt",
+      "hello",
+      target.logicalSandboxId,
+    );
+    expect(sandboxStub.readFileGuarded).toHaveBeenCalledWith("repro.txt", target.logicalSandboxId);
+    expect(sandboxStub.listFilesGuarded).toHaveBeenCalledWith(".", target.logicalSandboxId);
     expect(sandboxStub.execWithEgress).toHaveBeenCalledWith(
       "cat repro.txt",
       { egress: { profile: "install" }, timeoutMs: 30_000 },
-      "sandbox-1",
+      target.logicalSandboxId,
     );
-    expect(sandboxStub.destroyGuarded).toHaveBeenCalledWith("sandbox-1");
+    expect(sandboxStub.destroyGuarded).toHaveBeenCalledWith(target.logicalSandboxId);
   });
 
-  it("64 文字の DurableObjectId を @cloudflare/sandbox の上限である 63 文字に切り詰めて渡す", async () => {
-    sandboxStub.listFilesGuarded.mockResolvedValue([]);
-    sandboxStub.destroyGuarded.mockResolvedValue(undefined);
-    const durableObjectId = "a".repeat(64);
+  it("64 文字以上の物理 sandboxId や不正な ID を切り詰めず RangeError で拒否する", async () => {
+    const oversized = {
+      sandboxId: "a".repeat(64),
+      logicalSandboxId: "octo/repo#66:run-1:main:1",
+    };
+    const reserved = {
+      sandboxId: "admin",
+      logicalSandboxId: "octo/repo#66:run-1:main:1",
+    };
+    const badLogical = {
+      sandboxId: "sb-0123456789abcdef01234567-main-1",
+      logicalSandboxId: "bad\nlogical",
+    };
 
-    await entrypoint.listFiles(durableObjectId, ".");
-    await entrypoint.destroy(durableObjectId);
+    await expect(entrypoint.listFiles(oversized, ".")).rejects.toThrow(RangeError);
+    await expect(entrypoint.destroy(oversized)).rejects.toThrow(RangeError);
+    await expect(entrypoint.exec(reserved, "echo hi")).rejects.toThrow(RangeError);
+    await expect(entrypoint.readFile(badLogical, "README.md")).rejects.toThrow(RangeError);
+    expect(getSandboxMock).not.toHaveBeenCalled();
+  });
 
-    expect(getSandboxMock).toHaveBeenCalledWith(namespace, "a".repeat(63), {
-      normalizeId: true,
-    });
-    expect(sandboxStub.destroyGuarded).toHaveBeenCalledWith(durableObjectId);
+  it("Entrypoint 側でも DO ルーティング由来の 503 例外を [SANDBOX_TRANSIENT:...] へ正規化する", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    sandboxStub.execWithEgress.mockRejectedValueOnce(new Error("HTTP 503 Service Unavailable"));
+    const target = {
+      sandboxId: "sb-0123456789abcdef01234567-v0-1",
+      logicalSandboxId: "octo/repo#66:run-1:v0:1",
+    };
+
+    await expect(entrypoint.exec(target, "git fetch")).rejects.toThrow(
+      "[SANDBOX_TRANSIENT:HTTP_503:service_unavailable]",
+    );
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    // ReviewSandbox DO 側で既に正規化・ログ出力済みの SandboxTransientError は二重ログせずそのまま送出する
+    warnSpy.mockClear();
+    sandboxStub.execWithEgress.mockRejectedValueOnce(
+      formatSandboxTransientError(
+        { code: "CONTAINER_UNAVAILABLE", reason: "max_container_instances_exceeded" },
+        "capacity exhausted",
+      ),
+    );
+    await expect(entrypoint.exec(target, "git fetch")).rejects.toThrow(
+      "[SANDBOX_TRANSIENT:CONTAINER_UNAVAILABLE:max_container_instances_exceeded]",
+    );
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("wrangler.jsonc", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const raw = readFileSync(resolve(here, "../wrangler.jsonc"), "utf8");
+
+  it("コンテナリソースが basic / max_instances: 32 に引き上げられている", () => {
+    expect(raw).toMatch(/"instance_type"\s*:\s*"basic"/);
+    expect(raw).toMatch(/"max_instances"\s*:\s*32\b/);
   });
 });
 
