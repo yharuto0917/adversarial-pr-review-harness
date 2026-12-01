@@ -6,7 +6,9 @@
  * ここに残るのは Pi のツールが呼び出す先だけ。
  */
 
-import type { Finding } from "@repo/review-core";
+import type { ExecutionMode, Finding } from "@repo/review-core";
+
+import type { SandboxTarget } from "./sandbox-id.js";
 
 export interface ExecResult {
   readonly stdout: string;
@@ -46,6 +48,21 @@ export interface SandboxExecOptions extends SandboxPortExecOptions {
   readonly egress?: SandboxEgressPolicy;
 }
 
+/** Agent セッションの役割。ツール権限セットの機械的分離に使う。 */
+export type AgentRole = "main" | "verifier" | "synthesis" | "legacy";
+
+/** Sandbox リースの役割。Pi セッションを持たない Step 1 決定論的実行 (`step1`) を含む。 */
+export type SandboxLeaseRole = "step1" | "main" | "verifier" | "legacy";
+
+/** Sandbox リース単位の実行モード（`@repo/review-core` の `ExecutionMode` と共通）。 */
+export type SandboxLeaseExecutionMode = ExecutionMode;
+
+/** セッション単位の実行モード。Step 5 まとめ合成などコンテナ 0 セッションでは `no_sandbox`。 */
+export type SandboxExecutionMode = ExecutionMode | "no_sandbox";
+
+/** Sandbox 起動時の依存インストール戦略。 */
+export type SandboxInstallMode = "eager" | "lazy";
+
 /** サンドボックス（fs / shell）への出口。 */
 export interface SandboxPort {
   exec(command: string, options?: SandboxPortExecOptions): Promise<ExecResult>;
@@ -55,23 +72,30 @@ export interface SandboxPort {
 }
 
 /**
- * 複数のサンドボックスを id で引ける、SandboxPort のリモート版。
- * runner が RPC で公開し、orchestrator が sandboxId を固定して SandboxPort に束ねる。
+ * 複数のサンドボックスを物理 ID + 監査ログ用論理 ID (`SandboxTarget`) で引ける、SandboxPort のリモート版。
+ * runner が RPC で公開し、orchestrator が `SandboxTarget` を束ねて `SandboxPort` として扱う。
  */
 export interface SandboxService {
-  exec(sandboxId: string, command: string, options?: SandboxExecOptions): Promise<ExecResult>;
-  readFile(sandboxId: string, path: string): Promise<string>;
-  writeFile(sandboxId: string, path: string, content: string): Promise<void>;
-  listFiles(sandboxId: string, path: string): Promise<string[]>;
-  destroy(sandboxId: string): Promise<void>;
+  exec(target: SandboxTarget, command: string, options?: SandboxExecOptions): Promise<ExecResult>;
+  readFile(target: SandboxTarget, path: string): Promise<string>;
+  writeFile(target: SandboxTarget, path: string, content: string): Promise<void>;
+  listFiles(target: SandboxTarget, path: string): Promise<string[]>;
+  destroy(target: SandboxTarget): Promise<void>;
 }
 
-/** GitHub への出口。 */
-export interface GitHubPort {
+/** Agent ツールに露出してよい GitHub 読取専用ポート。 */
+export interface GitHubReadPort {
   getDiff(): Promise<string>;
+}
+
+/** Orchestrator 専用の GitHub 書込ポート。Agent ツールには一切露出しない。 */
+export interface GitHubWritePort {
   postReview(body: string): Promise<void>;
   resolveThread(threadId: string): Promise<void>;
 }
+
+/** Orchestrator 内部向けの GitHub フルポート（Read + Write）。 */
+export type GitHubPort = GitHubReadPort & GitHubWritePort;
 
 /** fingerprint を計算する前の指摘。fingerprint は集計時に review-core が付ける。 */
 export type FindingDraft = Omit<Finding, "fingerprint">;
@@ -84,17 +108,40 @@ export interface FindingsPort {
   report(finding: FindingDraft): Promise<void>;
 }
 
-/** ツールが依存するポートの束。 */
+/** ツール実行時に Pi (`ToolExecutionApi`) から渡される会話識別子とツール名。 */
+export interface ToolInvocationContext {
+  readonly conversationId: string;
+  readonly toolName: string;
+}
+
+/** 固定ポートまたは `conversationId` ごとの動的ポート解決関数。 */
+export type PortResolver<T> = T | ((context: ToolInvocationContext) => T | Promise<T>);
+
+/** ツールが依存するポートの束（GitHub は読取専用のみ）。 */
 export interface HarnessPorts {
   readonly sandbox: SandboxPort;
-  readonly github: GitHubPort;
+  readonly github: GitHubReadPort;
   readonly findings: FindingsPort;
 }
 
-/** sandboxId を固定して SandboxService を SandboxPort として扱う。 */
+/** 固定または会話単位に動的に `HarnessPorts` を供給するプロバイダ。 */
+export type HarnessPortsProvider = PortResolver<HarnessPorts>;
+
+/** `PortResolver<T>` から実行コンテキストに対応するポートを解決する。 */
+export async function resolvePort<T>(
+  resolver: PortResolver<T>,
+  context: ToolInvocationContext,
+): Promise<T> {
+  if (typeof resolver === "function") {
+    return await (resolver as (ctx: ToolInvocationContext) => T | Promise<T>)(context);
+  }
+  return resolver;
+}
+
+/** `SandboxTarget` を固定して `SandboxService` を `SandboxPort` として扱う。 */
 export function bindSandbox(
   service: SandboxService,
-  sandboxId: string,
+  target: SandboxTarget,
   defaultExecOptions?: SandboxExecOptions,
 ): SandboxPort {
   return {
@@ -103,15 +150,15 @@ export function bindSandbox(
       const timeoutMs = options?.timeoutMs ?? defaultExecOptions?.timeoutMs;
       const egress = defaultExecOptions?.egress;
       if (egress === undefined && timeoutMs === undefined) {
-        return service.exec(sandboxId, command);
+        return service.exec(target, command);
       }
-      return service.exec(sandboxId, command, {
+      return service.exec(target, command, {
         ...(egress !== undefined ? { egress } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
     },
-    readFile: (path) => service.readFile(sandboxId, path),
-    writeFile: (path, content) => service.writeFile(sandboxId, path, content),
-    listFiles: (path) => service.listFiles(sandboxId, path),
+    readFile: (path) => service.readFile(target, path),
+    writeFile: (path, content) => service.writeFile(target, path, content),
+    listFiles: (path) => service.listFiles(target, path),
   };
 }

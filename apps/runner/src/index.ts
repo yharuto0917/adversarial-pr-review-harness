@@ -1,6 +1,14 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { ContainerProxy, getSandbox, Sandbox } from "@cloudflare/sandbox";
-import type { ExecResult, SandboxExecOptions, SandboxService } from "@repo/harness";
+import { ContainerProxy, getSandbox, isPlatformTransientError, Sandbox } from "@cloudflare/sandbox";
+import {
+  type ExecResult,
+  formatSandboxTransientError,
+  parseSandboxTransientError,
+  type SandboxExecOptions,
+  type SandboxService,
+  type SandboxTarget,
+  validateSandboxTarget,
+} from "@repo/harness";
 
 import {
   CHECKOUT_EGRESS_TTL_MS,
@@ -24,6 +32,9 @@ import {
 /** コンテナが無通信のまま放置された場合に自動スリープするまでの時間（最終安全ネット）。 */
 export const SANDBOX_SLEEP_AFTER = "10m";
 
+const LOGICAL_SANDBOX_ID_STORAGE_KEY = "review_sandbox:logical_sandbox_id";
+const DESTROYED_STORAGE_KEY = "review_sandbox:destroyed";
+
 // 外向き HTTP/HTTPS インターセプトのために Worker エントリから再エクスポート必須
 export { ContainerProxy };
 
@@ -38,6 +49,52 @@ interface CheckoutAuthState {
   readonly repository: string;
   readonly authorization: string;
   readonly expiresAt: number;
+}
+
+interface TransientErrorLogContext {
+  readonly operation: string;
+  readonly sandboxId?: string | undefined;
+  readonly logicalSandboxId?: string | undefined;
+  /** `ReviewSandbox` DO 側で既にログ出力・正規化済みのエラーを二重ログしないためのフラグ。 */
+  readonly skipAlreadyFormatted?: boolean | undefined;
+}
+
+function isAlreadyFormattedTransientError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "SandboxTransientError" || error.message.startsWith("[SANDBOX_TRANSIENT:"))
+  );
+}
+
+function classifyTransientSandboxError(error: unknown, context: TransientErrorLogContext): unknown {
+  if (context.skipAlreadyFormatted && isAlreadyFormattedTransientError(error)) {
+    return error;
+  }
+
+  const parsed = parseSandboxTransientError(error);
+  const info =
+    parsed ??
+    (isPlatformTransientError(error)
+      ? ({ code: "PLATFORM_TRANSIENT", reason: "platform_transient" } as const)
+      : null);
+  if (info === null) {
+    return error;
+  }
+
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  console.warn({
+    event: "sandbox.transient_error",
+    operation: context.operation,
+    ...(context.sandboxId !== undefined ? { sandboxId: context.sandboxId } : {}),
+    ...(context.logicalSandboxId !== undefined
+      ? { logicalSandboxId: context.logicalSandboxId }
+      : {}),
+    code: info.code,
+    reason: info.reason,
+    ...(info.retryAfterMs !== undefined ? { retryAfterMs: info.retryAfterMs } : {}),
+    error: rawMessage,
+  });
+  return formatSandboxTransientError(info, rawMessage);
 }
 
 /**
@@ -59,6 +116,8 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
    * トークン本体は絶対に params やストレージに保存しない。
    */
   #checkoutAuth: CheckoutAuthState | null = null;
+  #logicalSandboxId: string | undefined;
+  #destroyed = false;
 
   #activeLockedOps = 0;
   #exclusiveActive = false;
@@ -71,12 +130,30 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
     super(ctx, env);
     // DO の再起動・クラッシュ・退避からの復帰時に、KV へ残留した checkout / install 設定を
     // 起動直後に必ず locked へリセットし fail-closed を保証する。
-    // Container 基底クラスの blockConcurrencyWhile は scheduleNextAlarm() 完了後に
-    // usingInterception = true を立てるため、ここで明示的に有効化してからリセットする。
+    // 永続化済みの logicalSandboxId と destroyed フラグも同時に復元する。
     this.ctx.blockConcurrencyWhile(async () => {
+      const storage = this.ctx.storage;
+      if (storage && typeof storage.get === "function") {
+        const [storedLogicalId, storedDestroyed] = await Promise.all([
+          storage.get<string>(LOGICAL_SANDBOX_ID_STORAGE_KEY),
+          storage.get<boolean>(DESTROYED_STORAGE_KEY),
+        ]);
+        if (typeof storedLogicalId === "string" && storedLogicalId.length > 0) {
+          this.#logicalSandboxId = storedLogicalId;
+        }
+        if (storedDestroyed === true) {
+          this.#destroyed = true;
+        }
+      }
       this.usingInterception = true;
       await this.applyOutboundInterceptionPromise;
-      await this.setOutboundHandler("locked");
+      if (this.#logicalSandboxId !== undefined) {
+        await this.setOutboundHandler("locked", {
+          logicalSandboxId: this.#logicalSandboxId,
+        } satisfies LockedEgressParams);
+      } else {
+        await this.setOutboundHandler("locked");
+      }
     });
   }
 
@@ -114,20 +191,27 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
     const phase: EgressPhase = egress?.profile ?? "locked";
     // 不正な timeoutMs でゲート待機やコンテナ破棄が走らないよう事前に検証・解決する
     const timeoutMs = resolveExecTimeoutMs(phase, options?.timeoutMs);
+    const allowReinitialize = egress?.profile === "checkout" && egress.resetContainer === true;
+    // 破棄済み DO への遅延呼び出しが logicalSandboxId ストレージを上書きしないよう先に拒否する
+    if (!allowReinitialize) {
+      this.#assertNotPermanentlyDestroyed();
+    }
+    const effectiveLogicalId = await this.#rememberLogicalSandboxId(logicalSandboxId);
     // ゲート待機前に破棄世代を捕捉し、待機中に destroyGuarded() が走った場合の復活・egress 再開放を防ぐ
     const entryEpoch = this.#destroyEpoch;
 
     if (!egress || egress.profile === "locked") {
       return this.#withLockedGate(entryEpoch, () =>
-        this.#execTimed(command, timeoutMs, entryEpoch, "locked"),
+        this.#execTimed(command, timeoutMs, entryEpoch, "locked", effectiveLogicalId),
       );
     }
 
     if (egress.profile === "checkout") {
-      return this.#withExclusiveGate(entryEpoch, "checkout", async () => {
+      return this.#withExclusiveGate(entryEpoch, "checkout", allowReinitialize, async () => {
         if (egress.resetContainer) {
           await this.destroy();
           this.#assertNotDestroyedDuringPhase(entryEpoch, "checkout");
+          await this.#clearDestroyedFlag();
         }
         // resetContainer 時はコンテナのコールドスタート時間を挟むため、起動予算込みで TTL を確保する
         // （完了・失敗時は finally で即時失効・locked 復帰されるため実効的な開放窓は増えない）
@@ -152,31 +236,37 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
           repository: egress.repository,
           expiresAt,
           ...(tokenId !== undefined ? { tokenId } : {}),
-          ...(logicalSandboxId !== undefined ? { logicalSandboxId } : {}),
+          ...(effectiveLogicalId !== undefined ? { logicalSandboxId: effectiveLogicalId } : {}),
         };
         try {
           await this.setOutboundHandler("checkout", params);
           this.#assertNotDestroyedDuringPhase(entryEpoch, "checkout");
-          return await this.#execTimed(command, timeoutMs, entryEpoch, "checkout");
+          return await this.#execTimed(
+            command,
+            timeoutMs,
+            entryEpoch,
+            "checkout",
+            effectiveLogicalId,
+          );
         } finally {
           this.#checkoutAuth = null;
-          await this.#resetToLocked(logicalSandboxId);
+          await this.#resetToLocked(effectiveLogicalId);
         }
       });
     }
 
-    return this.#withExclusiveGate(entryEpoch, "install", async () => {
+    return this.#withExclusiveGate(entryEpoch, "install", false, async () => {
       const expiresAt = Date.now() + INSTALL_EGRESS_TTL_MS;
       const params: InstallEgressParams = {
         expiresAt,
-        ...(logicalSandboxId !== undefined ? { logicalSandboxId } : {}),
+        ...(effectiveLogicalId !== undefined ? { logicalSandboxId: effectiveLogicalId } : {}),
       };
       try {
         await this.setOutboundHandler("install", params);
         this.#assertNotDestroyedDuringPhase(entryEpoch, "install");
-        return await this.#execTimed(command, timeoutMs, entryEpoch, "install");
+        return await this.#execTimed(command, timeoutMs, entryEpoch, "install", effectiveLogicalId);
       } finally {
-        await this.#resetToLocked(logicalSandboxId);
+        await this.#resetToLocked(effectiveLogicalId);
       }
     });
   }
@@ -184,19 +274,22 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
   /**
    * サンドボックスコンテナを安全に破棄する。
    * `#egressPoisoned` 状態やハング中の排他フェーズでも破棄をブロックしないようゲートは経由せず、
-   * オンメモリ認証のクリアと `locked` 復帰試行の後に必ず `this.destroy()` を実行する。
+   * `destroyed` 永続化・オンメモリ認証クリア・`locked` 復帰試行の後に必ず `this.destroy()` を実行する。
    */
   async destroyGuarded(logicalSandboxId?: string): Promise<void> {
     this.#destroyEpoch += 1;
+    this.#destroyed = true;
     this.#checkoutAuth = null;
+    const effectiveLogicalId = await this.#rememberLogicalSandboxId(logicalSandboxId);
     const startedAt = Date.now();
     let resetError: string | undefined;
     try {
+      await this.#persistDestroyedFlag();
       try {
         await this.applyOutboundInterceptionPromise;
-        if (logicalSandboxId !== undefined) {
+        if (effectiveLogicalId !== undefined) {
           await this.setOutboundHandler("locked", {
-            logicalSandboxId,
+            logicalSandboxId: effectiveLogicalId,
           } satisfies LockedEgressParams);
         } else {
           await this.setOutboundHandler("locked");
@@ -208,7 +301,7 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
       console.info({
         event: "sandbox.lifecycle.destroy",
         outcome: "success",
-        ...(logicalSandboxId !== undefined ? { logicalSandboxId } : {}),
+        ...(effectiveLogicalId !== undefined ? { logicalSandboxId: effectiveLogicalId } : {}),
         ...(resetError !== undefined ? { resetError } : {}),
         durationMs: Date.now() - startedAt,
       });
@@ -216,7 +309,7 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
       console.error({
         event: "sandbox.lifecycle.destroy",
         outcome: "error",
-        ...(logicalSandboxId !== undefined ? { logicalSandboxId } : {}),
+        ...(effectiveLogicalId !== undefined ? { logicalSandboxId: effectiveLogicalId } : {}),
         ...(resetError !== undefined ? { resetError } : {}),
         durationMs: Date.now() - startedAt,
         error: error instanceof Error ? error.message : String(error),
@@ -228,17 +321,24 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
   async #execTimed(
     command: string,
     timeoutMs: number,
-    expectedEpoch?: number,
-    phase?: EgressPhase,
+    expectedEpoch: number,
+    phase: EgressPhase,
+    logicalSandboxId?: string,
   ): Promise<ExecResult> {
     const nonce = crypto.randomUUID();
     const wrapped = wrapCommandWithTimeout(command, timeoutMs, nonce);
     const outerTimeoutMs = computeOuterTimeoutMs(timeoutMs);
-    const { stdout, stderr, exitCode } = await this.exec(wrapped, { timeout: outerTimeoutMs });
-    if (expectedEpoch !== undefined && phase !== undefined) {
-      this.#assertNotDestroyedDuringPhase(expectedEpoch, phase);
+    let raw: { readonly stdout: string; readonly stderr: string; readonly exitCode: number };
+    try {
+      raw = await this.exec(wrapped, { timeout: outerTimeoutMs });
+    } catch (error) {
+      throw classifyTransientSandboxError(error, {
+        operation: `exec:${phase}`,
+        logicalSandboxId,
+      });
     }
-    return extractTimedOutResult({ stdout, stderr, exitCode }, nonce, timeoutMs);
+    this.#assertNotDestroyedDuringPhase(expectedEpoch, phase);
+    return extractTimedOutResult(raw, nonce, timeoutMs);
   }
 
   #assertNotDestroyedDuringPhase(expectedEpoch: number, phase: EgressPhase): void {
@@ -247,33 +347,128 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
     }
   }
 
+  #assertNotPermanentlyDestroyed(): void {
+    if (this.#destroyed) {
+      throw new Error("sandbox has been destroyed");
+    }
+  }
+
   /** 排他フェーズ（checkout / install）と競合しないようゲート経由でファイルを読み取る。 */
-  async readFileGuarded(path: string): Promise<string> {
+  async readFileGuarded(path: string, logicalSandboxId?: string): Promise<string> {
+    this.#assertNotPermanentlyDestroyed();
+    const effectiveLogicalId = await this.#rememberLogicalSandboxId(logicalSandboxId);
     const entryEpoch = this.#destroyEpoch;
     return this.#withLockedGate(entryEpoch, async () => {
-      const file = await this.readFile(path);
-      this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
-      return file.content;
+      try {
+        const file = await this.readFile(path);
+        this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
+        return file.content;
+      } catch (error) {
+        throw classifyTransientSandboxError(error, {
+          operation: "readFile",
+          logicalSandboxId: effectiveLogicalId,
+        });
+      }
     });
   }
 
   /** 排他フェーズ（checkout / install）と競合しないようゲート経由でファイルを書き込む。 */
-  async writeFileGuarded(path: string, content: string): Promise<void> {
+  async writeFileGuarded(path: string, content: string, logicalSandboxId?: string): Promise<void> {
+    this.#assertNotPermanentlyDestroyed();
+    const effectiveLogicalId = await this.#rememberLogicalSandboxId(logicalSandboxId);
     const entryEpoch = this.#destroyEpoch;
     await this.#withLockedGate(entryEpoch, async () => {
-      await this.writeFile(path, content);
-      this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
+      try {
+        await this.writeFile(path, content);
+        this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
+      } catch (error) {
+        throw classifyTransientSandboxError(error, {
+          operation: "writeFile",
+          logicalSandboxId: effectiveLogicalId,
+        });
+      }
     });
   }
 
   /** 排他フェーズ（checkout / install）と競合しないようゲート経由でファイル一覧を取得する。 */
-  async listFilesGuarded(path: string): Promise<string[]> {
+  async listFilesGuarded(path: string, logicalSandboxId?: string): Promise<string[]> {
+    this.#assertNotPermanentlyDestroyed();
+    const effectiveLogicalId = await this.#rememberLogicalSandboxId(logicalSandboxId);
     const entryEpoch = this.#destroyEpoch;
     return this.#withLockedGate(entryEpoch, async () => {
-      const listing = await this.listFiles(path);
-      this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
-      return listing.files.map((file) => file.name);
+      try {
+        const listing = await this.listFiles(path);
+        this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
+        return listing.files.map((file) => file.name);
+      } catch (error) {
+        throw classifyTransientSandboxError(error, {
+          operation: "listFiles",
+          logicalSandboxId: effectiveLogicalId,
+        });
+      }
     });
+  }
+
+  async #rememberLogicalSandboxId(logicalSandboxId?: string): Promise<string | undefined> {
+    if (logicalSandboxId !== undefined && logicalSandboxId.length > 0) {
+      if (this.#logicalSandboxId !== logicalSandboxId) {
+        this.#logicalSandboxId = logicalSandboxId;
+        const storage = this.ctx.storage;
+        if (storage && typeof storage.put === "function") {
+          try {
+            await storage.put(LOGICAL_SANDBOX_ID_STORAGE_KEY, logicalSandboxId);
+          } catch (error) {
+            // ストレージ書込失敗時はオンメモリ値を保持して継続する
+            console.warn({
+              event: "sandbox.storage.write_failed",
+              key: LOGICAL_SANDBOX_ID_STORAGE_KEY,
+              logicalSandboxId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      }
+    }
+    return this.#logicalSandboxId;
+  }
+
+  async #persistDestroyedFlag(): Promise<void> {
+    const storage = this.ctx.storage;
+    if (storage && typeof storage.put === "function") {
+      try {
+        await storage.put(DESTROYED_STORAGE_KEY, true);
+      } catch (error) {
+        // 破棄自体は必ず続行する
+        console.warn({
+          event: "sandbox.storage.write_failed",
+          key: DESTROYED_STORAGE_KEY,
+          ...(this.#logicalSandboxId !== undefined
+            ? { logicalSandboxId: this.#logicalSandboxId }
+            : {}),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
+  async #clearDestroyedFlag(): Promise<void> {
+    this.#destroyed = false;
+    const storage = this.ctx.storage;
+    if (storage && typeof storage.delete === "function") {
+      try {
+        await storage.delete(DESTROYED_STORAGE_KEY);
+      } catch (error) {
+        // 削除失敗は次回の明示 resetContainer で再試行される
+        console.warn({
+          event: "sandbox.storage.delete_failed",
+          key: DESTROYED_STORAGE_KEY,
+          ...(this.#logicalSandboxId !== undefined
+            ? { logicalSandboxId: this.#logicalSandboxId }
+            : {}),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   }
 
   async #resetToLocked(logicalSandboxId?: string): Promise<void> {
@@ -320,6 +515,7 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
   async #withLockedGate<T>(entryEpoch: number, fn: () => Promise<T>): Promise<T> {
     this.#assertEgressHealthy();
     this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
+    this.#assertNotPermanentlyDestroyed();
     if (this.#exclusiveActive || this.#exclusiveWaiters.length > 0) {
       await new Promise<void>((resolve) => {
         this.#lockedWaiters.push(resolve);
@@ -331,6 +527,7 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
       this.#assertEgressHealthy();
       await this.applyOutboundInterceptionPromise;
       this.#assertNotDestroyedDuringPhase(entryEpoch, "locked");
+      this.#assertNotPermanentlyDestroyed();
       return await fn();
     } finally {
       this.#activeLockedOps -= 1;
@@ -341,10 +538,14 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
   async #withExclusiveGate<T>(
     entryEpoch: number,
     phase: Extract<EgressPhase, "checkout" | "install">,
+    allowReinitialize: boolean,
     fn: () => Promise<T>,
   ): Promise<T> {
     this.#assertEgressHealthy();
     this.#assertNotDestroyedDuringPhase(entryEpoch, phase);
+    if (!allowReinitialize) {
+      this.#assertNotPermanentlyDestroyed();
+    }
     if (this.#exclusiveActive || this.#activeLockedOps > 0) {
       await new Promise<void>((resolve) => {
         this.#exclusiveWaiters.push(resolve);
@@ -356,6 +557,9 @@ export class ReviewSandbox extends Sandbox<RunnerEnv> {
       this.#assertEgressHealthy();
       await this.applyOutboundInterceptionPromise;
       this.#assertNotDestroyedDuringPhase(entryEpoch, phase);
+      if (!allowReinitialize) {
+        this.#assertNotPermanentlyDestroyed();
+      }
       return await fn();
     } finally {
       this.#exclusiveActive = false;
@@ -501,38 +705,91 @@ ReviewSandbox.outbound = lockedOutboundHandler;
 
 /**
  * gateway の Durable Object から service binding 経由で呼ばれる RPC の入口。
- * Pi のツール（exec / read_file / write_file / list_files）および
- * ReviewOrchestrator のセットアップ（checkout / install）の実体がここになる。
+ * 63 文字安全な物理 `sandboxId` と監査ログ用 `logicalSandboxId` (`SandboxTarget`) を分離受領し、
+ * 無言の切り詰めを行わず厳格に検証したうえで `ReviewSandbox` DO へ委譲する。
  */
 export class SandboxEntrypoint extends WorkerEntrypoint<RunnerEnv> implements SandboxService {
   async exec(
-    sandboxId: string,
+    target: SandboxTarget,
     command: string,
     options?: SandboxExecOptions,
   ): Promise<ExecResult> {
-    return this.#sandbox(sandboxId).execWithEgress(command, options, sandboxId);
+    const validated = validateSandboxTarget(target);
+    try {
+      return await this.#sandbox(validated.sandboxId).execWithEgress(
+        command,
+        options,
+        validated.logicalSandboxId,
+      );
+    } catch (error) {
+      throw classifyTransientSandboxError(error, {
+        operation: "rpc:exec",
+        sandboxId: validated.sandboxId,
+        logicalSandboxId: validated.logicalSandboxId,
+        skipAlreadyFormatted: true,
+      });
+    }
   }
 
-  async readFile(sandboxId: string, path: string): Promise<string> {
-    return this.#sandbox(sandboxId).readFileGuarded(path);
+  async readFile(target: SandboxTarget, path: string): Promise<string> {
+    const validated = validateSandboxTarget(target);
+    try {
+      return await this.#sandbox(validated.sandboxId).readFileGuarded(
+        path,
+        validated.logicalSandboxId,
+      );
+    } catch (error) {
+      throw classifyTransientSandboxError(error, {
+        operation: "rpc:readFile",
+        sandboxId: validated.sandboxId,
+        logicalSandboxId: validated.logicalSandboxId,
+        skipAlreadyFormatted: true,
+      });
+    }
   }
 
-  async writeFile(sandboxId: string, path: string, content: string): Promise<void> {
-    await this.#sandbox(sandboxId).writeFileGuarded(path, content);
+  async writeFile(target: SandboxTarget, path: string, content: string): Promise<void> {
+    const validated = validateSandboxTarget(target);
+    try {
+      await this.#sandbox(validated.sandboxId).writeFileGuarded(
+        path,
+        content,
+        validated.logicalSandboxId,
+      );
+    } catch (error) {
+      throw classifyTransientSandboxError(error, {
+        operation: "rpc:writeFile",
+        sandboxId: validated.sandboxId,
+        logicalSandboxId: validated.logicalSandboxId,
+        skipAlreadyFormatted: true,
+      });
+    }
   }
 
-  async listFiles(sandboxId: string, path: string): Promise<string[]> {
-    return this.#sandbox(sandboxId).listFilesGuarded(path);
+  async listFiles(target: SandboxTarget, path: string): Promise<string[]> {
+    const validated = validateSandboxTarget(target);
+    try {
+      return await this.#sandbox(validated.sandboxId).listFilesGuarded(
+        path,
+        validated.logicalSandboxId,
+      );
+    } catch (error) {
+      throw classifyTransientSandboxError(error, {
+        operation: "rpc:listFiles",
+        sandboxId: validated.sandboxId,
+        logicalSandboxId: validated.logicalSandboxId,
+        skipAlreadyFormatted: true,
+      });
+    }
   }
 
-  async destroy(sandboxId: string): Promise<void> {
-    await this.#sandbox(sandboxId).destroyGuarded(sandboxId);
+  async destroy(target: SandboxTarget): Promise<void> {
+    const validated = validateSandboxTarget(target);
+    await this.#sandbox(validated.sandboxId).destroyGuarded(validated.logicalSandboxId);
   }
 
   #sandbox(sandboxId: string) {
-    // DurableObjectId.toString() は 64 文字だが、@cloudflare/sandbox は
-    // DNS ラベル長に合わせて 63 文字までしか受け付けない。
-    return getSandbox(this.env.Sandbox, sandboxId.slice(0, 63), { normalizeId: true });
+    return getSandbox(this.env.Sandbox, sandboxId, { normalizeId: true });
   }
 }
 

@@ -16,9 +16,16 @@ import type {
   HarnessPorts,
   SandboxPortExecOptions,
   SandboxService,
+  ToolInvocationContext,
 } from "../ports.js";
 import { bindSandbox } from "../ports.js";
-import { createReviewExtension } from "./extension.js";
+import type { SandboxTarget } from "../sandbox-id.js";
+import {
+  allowedToolNamesFor,
+  createReviewExtension,
+  renderReviewPreamble,
+  selectToolsForRole,
+} from "./extension.js";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -38,19 +45,23 @@ function fakePorts(execResult?: ExecResult) {
         execCalls.push({ command, options, argCount: args.length });
         return execResult ?? { stdout: "1 failed", stderr: "", exitCode: 1 };
       },
-      readFile: async (path) => `content of ${path}`,
-      writeFile: async () => {},
-      listFiles: async () => [],
+      readFile: async (path) => {
+        calls.push(`readFile ${path}`);
+        return `content of ${path}`;
+      },
+      writeFile: async (path) => {
+        calls.push(`writeFile ${path}`);
+      },
+      listFiles: async (path) => {
+        calls.push(`listFiles ${path}`);
+        return [];
+      },
     },
     github: {
       getDiff: async () => {
         calls.push("getDiff");
         return "diff --git a/src/sum.ts b/src/sum.ts";
       },
-      postReview: async (body) => {
-        calls.push(`postReview ${body}`);
-      },
-      resolveThread: async () => {},
     },
     findings: {
       report: async (finding) => {
@@ -68,23 +79,34 @@ async function runReview(responses: FauxResponseStep[], execResult?: ExecResult)
   faux.setResponses(responses);
   const models = createModels();
   models.setProvider(faux.provider);
+
   const registry = createRegistry();
   registry.install(createReviewExtension(fakes.ports));
 
   const harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
-  const model = faux.getModel();
-  const root = await harness.root(context, {
-    agent: { model: { provider: model.provider, modelId: model.id } },
-  });
-  const submission = await root.submit({ type: "input", content: "PR #1 をレビュー" }, context);
-  const settled = await submission.wait(context);
-  await harness.close(context);
-
-  return { ...fakes, settled, pendingResponses: faux.getPendingResponseCount() };
+  try {
+    const model = faux.getModel();
+    const conversation = await harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: { model: { provider: model.provider, modelId: model.id } },
+      },
+      context,
+    );
+    const submission = await conversation.submit(
+      { type: "input", content: "PR #1 をレビューして" },
+      context,
+    );
+    const settled = await submission.wait(context);
+    return { ...fakes, settled, pendingResponses: faux.getPendingResponseCount() };
+  } finally {
+    await harness.close(context);
+  }
 }
 
-const toolCall = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
-  fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+function toolCall(name: string, args: Parameters<typeof fauxToolCall>[1]) {
+  return fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+}
 
 describe("createReviewExtension", () => {
   it("Pi のループからツールが呼ばれ、指摘が FindingsPort に届く", async () => {
@@ -98,12 +120,11 @@ describe("createReviewExtension", () => {
         title: "空配列で例外になる",
         body: "pnpm test が 1 件失敗する。",
       }),
-      toolCall("post_review", { body: "1 件の問題を確認" }),
       fauxAssistantMessage(fauxText("レビュー完了")),
     ]);
 
     expect(settled.status).toBe("done");
-    expect(calls).toEqual(["getDiff", "exec pnpm test", "postReview 1 件の問題を確認"]);
+    expect(calls).toEqual(["getDiff", "exec pnpm test"]);
     expect(reported).toEqual([
       {
         path: "src/sum.ts",
@@ -114,6 +135,28 @@ describe("createReviewExtension", () => {
       },
     ]);
     expect(pendingResponses).toBe(0);
+  });
+
+  it("post_review と resolve_thread はツール登録から完全除外されており呼び出せない", async () => {
+    const toolResults: Array<{ toolName: string; isError: boolean }> = [];
+    const { settled } = await runReview([
+      toolCall("post_review", { body: "勝手に投稿" }),
+      toolCall("resolve_thread", { threadId: "PRRT_1" }),
+      (ctx) => {
+        for (const msg of ctx.messages) {
+          if (msg.role === "toolResult") {
+            toolResults.push({ toolName: msg.toolName, isError: msg.isError });
+          }
+        }
+        return fauxAssistantMessage(fauxText("書込ツールは使えない"));
+      },
+    ]);
+
+    expect(settled.status).toBe("done");
+    expect(toolResults).toEqual([
+      { toolName: "post_review", isError: true },
+      { toolName: "resolve_thread", isError: true },
+    ]);
   });
 
   it("行番号を省いた指摘は line: null として記録する", async () => {
@@ -181,20 +224,203 @@ describe("createReviewExtension", () => {
       text: "exit code: 124 (timed out)\n--- stdout ---\npartial\n--- stderr ---\ncommand timed out after 45000ms",
     });
   });
+
+  it("複数会話が同一 Registry 上で api.conversationId 経由で個別の Sandbox と FindingsPort へ動的ルーティングされる", async () => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const portsByConversation = new Map<string, ReturnType<typeof fakePorts>>();
+    const observedContexts: ToolInvocationContext[] = [];
+    const registry = createRegistry();
+    registry.install(
+      createReviewExtension((invCtx) => {
+        observedContexts.push(invCtx);
+        const entry = portsByConversation.get(invCtx.conversationId);
+        if (!entry) {
+          throw new Error(`unknown conversationId: ${invCtx.conversationId}`);
+        }
+        return entry.ports;
+      }),
+    );
+
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
+    try {
+      const model = faux.getModel();
+      const convA = await harness.createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: { model: { provider: model.provider, modelId: model.id } },
+        },
+        context,
+      );
+      const convB = await harness.createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: { model: { provider: model.provider, modelId: model.id } },
+        },
+        context,
+      );
+
+      const idA = String(convA.id);
+      const idB = String(convB.id);
+      expect(idA).not.toBe(idB);
+
+      const fakeA = fakePorts({ stdout: "from-A", stderr: "", exitCode: 0 });
+      const fakeB = fakePorts({ stdout: "from-B", stderr: "", exitCode: 0 });
+      portsByConversation.set(idA, fakeA);
+      portsByConversation.set(idB, fakeB);
+
+      // 会話 A と B にそれぞれ異なるコマンド・ファイル・指摘を実行させる
+      faux.setResponses([
+        toolCall("read_file", { path: "a.ts" }),
+        toolCall("exec", { command: "echo A" }),
+        toolCall("report_finding", {
+          path: "a.ts",
+          line: 10,
+          severity: "major",
+          title: "finding A",
+          body: "only in A",
+        }),
+        fauxAssistantMessage(fauxText("A done")),
+      ]);
+      const subA = await convA.submit({ type: "input", content: "review A" }, context);
+      await subA.wait(context);
+
+      faux.setResponses([
+        toolCall("read_file", { path: "b.ts" }),
+        toolCall("exec", { command: "echo B" }),
+        toolCall("report_finding", {
+          path: "b.ts",
+          line: 20,
+          severity: "minor",
+          title: "finding B",
+          body: "only in B",
+        }),
+        fauxAssistantMessage(fauxText("B done")),
+      ]);
+      const subB = await convB.submit({ type: "input", content: "review B" }, context);
+      await subB.wait(context);
+
+      expect(fakeA.calls).toEqual(["readFile a.ts", "exec echo A"]);
+      expect(fakeB.calls).toEqual(["readFile b.ts", "exec echo B"]);
+      expect(fakeA.reported.map((f) => f.title)).toEqual(["finding A"]);
+      expect(fakeB.reported.map((f) => f.title)).toEqual(["finding B"]);
+      expect(observedContexts).toEqual([
+        { conversationId: idA, toolName: "read_file" },
+        { conversationId: idA, toolName: "exec" },
+        { conversationId: idA, toolName: "report_finding" },
+        { conversationId: idB, toolName: "read_file" },
+        { conversationId: idB, toolName: "exec" },
+        { conversationId: idB, toolName: "report_finding" },
+      ]);
+    } finally {
+      await harness.close(context);
+    }
+  });
+
+  it("役割と実行モードでツール権限を機械的に分離し、static_only セッションでは exec / write_file を遮断する", async () => {
+    expect(allowedToolNamesFor("main", "full")).toEqual([
+      "get_diff",
+      "read_file",
+      "list_files",
+      "write_file",
+      "exec",
+      "report_finding",
+    ]);
+    expect(allowedToolNamesFor("verifier", "static_only")).toEqual([
+      "get_diff",
+      "read_file",
+      "list_files",
+      "report_finding",
+    ]);
+    expect(allowedToolNamesFor("synthesis", "no_sandbox")).toEqual(["get_diff"]);
+    expect(() => allowedToolNamesFor("synthesis", "full")).toThrow(RangeError);
+
+    const fakes = fakePorts();
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    const registry = createRegistry();
+    registry.install(createReviewExtension(fakes.ports));
+    const allTools = registry
+      .snapshot()
+      .tools()
+      .map((entry) => entry.tool);
+
+    const staticTools = selectToolsForRole(allTools, "verifier", "static_only");
+    expect(staticTools.map((t) => t.name)).toEqual([
+      "get_diff",
+      "read_file",
+      "list_files",
+      "report_finding",
+    ]);
+    expect(renderReviewPreamble(staticTools)).toContain("シェル実行およびファイル書き込みは禁止");
+    expect(renderReviewPreamble(staticTools)).not.toContain("post_review");
+
+    const synthTools = selectToolsForRole(allTools, "synthesis", "no_sandbox");
+    expect(synthTools.map((t) => t.name)).toEqual(["get_diff"]);
+    expect(renderReviewPreamble(synthTools)).toContain(
+      "サンドボックス実行権限も GitHub 書込権限も",
+    );
+
+    const harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
+    try {
+      const model = faux.getModel();
+      const toolResults: Array<{ toolName: string; isError: boolean }> = [];
+      faux.setResponses([
+        toolCall("read_file", { path: "src/index.ts" }),
+        toolCall("exec", { command: "rm -rf /" }),
+        toolCall("write_file", { path: "evil.ts", content: "bad" }),
+        (ctx) => {
+          for (const msg of ctx.messages) {
+            if (msg.role === "toolResult") {
+              toolResults.push({ toolName: msg.toolName, isError: msg.isError });
+            }
+          }
+          return fauxAssistantMessage(fauxText("static only done"));
+        },
+      ]);
+
+      const conv = await harness.createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: {
+            model: { provider: model.provider, modelId: model.id },
+            tools: staticTools,
+          },
+        },
+        context,
+      );
+      const sub = await conv.submit({ type: "input", content: "static review" }, context);
+      const settled = await sub.wait(context);
+
+      expect(settled.status).toBe("done");
+      expect(fakes.calls).toEqual(["readFile src/index.ts"]);
+      expect(toolResults).toEqual([
+        { toolName: "read_file", isError: false },
+        { toolName: "exec", isError: true },
+        { toolName: "write_file", isError: true },
+      ]);
+    } finally {
+      await harness.close(context);
+    }
+  });
 });
 
 describe("bindSandbox", () => {
-  it("SandboxPort 経由の実行時オブジェクトに egress が混入しても timeoutMs だけを転送し egress を上書きさせない", async () => {
+  it("SandboxTarget（物理 ID + 論理 ID）を保持し、SandboxPort 経由の egress 注入を遮断する", async () => {
     const serviceCalls: Array<{
-      readonly sandboxId: string;
+      readonly target: SandboxTarget;
       readonly command: string;
       readonly options: unknown;
       readonly argCount: number;
     }> = [];
     const service: SandboxService = {
       exec: async (...args) => {
-        const [sandboxId, command, options] = args;
-        serviceCalls.push({ sandboxId, command, options, argCount: args.length });
+        const [target, command, options] = args;
+        serviceCalls.push({ target, command, options, argCount: args.length });
         return { stdout: "", stderr: "", exitCode: 0 };
       },
       readFile: async () => "",
@@ -203,21 +429,30 @@ describe("bindSandbox", () => {
       destroy: async () => {},
     };
 
-    const lockedPort = bindSandbox(service, "sb-1");
+    const target1: SandboxTarget = {
+      sandboxId: "sb-0123456789abcdef01234567-main-1",
+      logicalSandboxId: "octo/repo#1:run-1:main:1",
+    };
+    const target2: SandboxTarget = {
+      sandboxId: "sb-0123456789abcdef01234567-v0-2",
+      logicalSandboxId: "octo/repo#1:run-1:v0:2",
+    };
+
+    const lockedPort = bindSandbox(service, target1);
     await lockedPort.exec("echo plain");
     await lockedPort.exec("echo inject", {
       timeoutMs: 15_000,
       egress: { profile: "install" },
     } as unknown as SandboxPortExecOptions);
 
-    const installPort = bindSandbox(service, "sb-2", { egress: { profile: "install" } });
+    const installPort = bindSandbox(service, target2, { egress: { profile: "install" } });
     await installPort.exec("pnpm install", { timeoutMs: 180_000 });
 
     expect(serviceCalls).toEqual([
-      { sandboxId: "sb-1", command: "echo plain", options: undefined, argCount: 2 },
-      { sandboxId: "sb-1", command: "echo inject", options: { timeoutMs: 15_000 }, argCount: 3 },
+      { target: target1, command: "echo plain", options: undefined, argCount: 2 },
+      { target: target1, command: "echo inject", options: { timeoutMs: 15_000 }, argCount: 3 },
       {
-        sandboxId: "sb-2",
+        target: target2,
         command: "pnpm install",
         options: { egress: { profile: "install" }, timeoutMs: 180_000 },
         argCount: 3,

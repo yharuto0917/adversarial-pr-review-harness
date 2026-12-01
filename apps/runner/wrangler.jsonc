@@ -7,12 +7,14 @@
   "observability": { "enabled": true },
   // install フェーズで既定レジストリ以外に追加許可する公開 FQDN が必要な場合は、
   // 環境変数 SANDBOX_EXTRA_ALLOWED_HOSTS（カンマ区切り）を設定する。
+  // instance_type は初期 "basic" とし、大規模 TS / Rust 運用時は "standard-1" へ切替可能。
+  // max_instances は敵対的検証の同時上限 5 × 複数 PR 並行処理を考慮し 32 とする。
   "containers": [
     {
       "class_name": "ReviewSandbox",
       "image": "./Dockerfile",
-      "instance_type": "lite",
-      "max_instances": 1
+      "instance_type": "basic",
+      "max_instances": 32
     }
   ],
   "durable_objects": {

@@ -1,4 +1,10 @@
-import { bindSandbox, createReviewModels, parseModelRef } from "@repo/harness";
+import {
+  bindSandbox,
+  createReviewModels,
+  parseModelRef,
+  SANDBOX_ID_PREFIX,
+  validatePhysicalSandboxId,
+} from "@repo/harness";
 import { DEFAULT_REVIEW_MODEL, VAULT_INSTANCE_NAME, vaultCredentials } from "@repo/orchestrator";
 import { Hono } from "hono";
 
@@ -102,8 +108,28 @@ adminRoutes.post("/credentials/:providerId/verify", async (c) => {
  * 4 操作を順に呼び、すべてサンドボックスまで届いて結果が返るかを確かめる。
  */
 adminRoutes.post("/sandbox/verify", async (c) => {
-  const sandboxId = c.req.query("sandboxId") ?? "verify";
-  const sandbox = bindSandbox(c.env.RUNNER, sandboxId);
+  const rawSandboxId = c.req.query("sandboxId") ?? "verify";
+  let sandboxId: string;
+  try {
+    sandboxId = validatePhysicalSandboxId(rawSandboxId);
+  } catch (error) {
+    return c.json({ ok: false, sandboxId: rawSandboxId, reason: describe(error) }, 400);
+  }
+  if (sandboxId.startsWith(SANDBOX_ID_PREFIX)) {
+    return c.json(
+      {
+        ok: false,
+        sandboxId,
+        reason: `sandboxId starting with "${SANDBOX_ID_PREFIX}" is reserved for review sandboxes`,
+      },
+      400,
+    );
+  }
+
+  const sandbox = bindSandbox(c.env.RUNNER, {
+    sandboxId,
+    logicalSandboxId: `admin-verify:${sandboxId}`,
+  });
   const fileName = "verify.txt";
   const content = `verified-${Date.now()}`;
   try {
